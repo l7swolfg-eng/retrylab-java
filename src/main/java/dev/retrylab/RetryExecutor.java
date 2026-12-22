@@ -6,80 +6,140 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 public class RetryExecutor {
+    public enum Outcome {
+        SUCCESS,
+        RETRIES_EXHAUSTED,
+        NON_RETRYABLE_FAILURE
+    }
 
-    // Stores information about one HTTP attempt.
+    // Exactly one of statusCode and exception is present for each attempt.
     public record Attempt(
             int number,
-            int statusCode,
-            long retryDelayMillis
+            Integer statusCode,
+            IOException exception,
+            long delayBeforeMillis,
+            String retryAfter
     ) {
     }
 
-    // Stores the overall result and the history of attempts.
     public record Result(
-            int statusCode,
+            Outcome outcome,
             String body,
-            int attempts,
             long elapsedMillis,
             List<Attempt> history
     ) {
+        public Result {
+            history = List.copyOf(history);
+        }
+
+        public int attempts() {
+            return history.size();
+        }
+
+        public Integer statusCode() {
+            return history.getLast().statusCode();
+        }
+
+        public IOException exception() {
+            return history.getLast().exception();
+        }
     }
 
-    public static Result execute(
-            HttpClient client,
+    // A transport seam allows tests to script failures without real network errors.
+    @FunctionalInterface
+    interface Sender {
+        HttpResponse<String> send(HttpRequest request)
+                throws IOException, InterruptedException;
+    }
+
+    private final Sender sender;
+    private final Clock clock;
+    private final Sleeper sleeper;
+
+    public RetryExecutor(HttpClient client) {
+        this(client, Clock.system(), Sleeper.system());
+    }
+
+    public RetryExecutor(HttpClient client, Clock clock, Sleeper sleeper) {
+        this(request -> client.send(request, HttpResponse.BodyHandlers.ofString()),
+                clock, sleeper);
+        Objects.requireNonNull(client);
+    }
+
+    RetryExecutor(Sender sender, Clock clock, Sleeper sleeper) {
+        this.sender = Objects.requireNonNull(sender);
+        this.clock = Objects.requireNonNull(clock);
+        this.sleeper = Objects.requireNonNull(sleeper);
+    }
+
+    public Result execute(
             HttpRequest request,
             RetryStrategy strategy,
-            int maxRetries
-    ) throws IOException, InterruptedException {
+            RetryPolicy policy
+    ) throws InterruptedException {
+        Objects.requireNonNull(request);
+        Objects.requireNonNull(strategy);
+        Objects.requireNonNull(policy);
 
-        if (maxRetries < 0) {
-            throw new IllegalArgumentException("Retries cannot be negative");
-        }
-
-        int attempts = 0;
-        long startTime = System.nanoTime();
-
+        long start = clock.nanoTime();
         List<Attempt> history = new ArrayList<>();
+        long delayBefore = 0;
 
-        while (true) {
-            attempts++;
+        try {
+            for (int number = 1; ; number++) {
+                if (number > 1 && delayBefore > 0) {
+                    sleeper.sleep(delayBefore);
+                }
 
-            HttpResponse<String> response = client.send(
-                    request,
-                    HttpResponse.BodyHandlers.ofString()
-            );
+                HttpResponse<String> response = null;
+                IOException failure = null;
+                try {
+                    response = sender.send(request);
+                } catch (IOException e) {
+                    failure = e;
+                }
 
-            int status = response.statusCode();
+                Integer status = response == null ? null : response.statusCode();
+                String body = response == null ? null : response.body();
+                String retryAfter = response == null ? null
+                        : response.headers().firstValue("Retry-After").orElse(null);
 
-            System.out.println("Attempt " + attempts + ": HTTP " + status);
+                history.add(new Attempt(number, status, failure, delayBefore, retryAfter));
 
-            // Stop if the response is not retryable or retries are exhausted.
-            if (status != 503 || attempts > maxRetries) {
-                history.add(new Attempt(attempts, status, 0));
+                if (status != null && status >= 200 && status < 300) {
+                    return result(Outcome.SUCCESS, body, start, history);
+                }
 
-                long elapsedNanos = System.nanoTime() - startTime;
-                long elapsedMillis =
-                        TimeUnit.NANOSECONDS.toMillis(elapsedNanos);
+                boolean retryable = failure != null
+                        ? policy.isRetryable(request, failure)
+                        : policy.isRetryable(request, status);
 
-                return new Result(
-                        status,
-                        response.body(),
-                        attempts,
-                        elapsedMillis,
-                        List.copyOf(history)
+                if (!retryable) {
+                    return result(Outcome.NON_RETRYABLE_FAILURE, body, start, history);
+                }
+                if (!policy.hasAttemptsRemaining(number)) {
+                    return result(Outcome.RETRIES_EXHAUSTED, body, start, history);
+                }
+
+                // The first failed attempt precedes retry number one.
+                delayBefore = policy.delayMillis(
+                        strategy.delayMillis(number), retryAfter, clock.now()
                 );
             }
-
-            long delay = strategy.delayMillis(attempts);
-
-            // Record the delay scheduled after this failed attempt.
-            history.add(new Attempt(attempts, status, delay));
-
-            System.out.println("Waiting " + delay + " ms...");
-            Thread.sleep(delay);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
         }
+    }
+
+    private Result result(
+            Outcome outcome, String body, long start, List<Attempt> history
+    ) {
+        long elapsed = TimeUnit.NANOSECONDS.toMillis(clock.nanoTime() - start);
+        return new Result(outcome, body, elapsed, history);
     }
 }

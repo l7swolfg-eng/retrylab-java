@@ -7,82 +7,106 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class RetryLabServer {
+    private final int failuresBeforeSuccess;
+    private final int port;
+    private HttpServer server;
 
-    public static void main(String[] args) throws IOException {
+    public RetryLabServer(int failuresBeforeSuccess, int port) {
+        if (failuresBeforeSuccess < 0) {
+            throw new IllegalArgumentException("Failures cannot be negative");
+        }
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("Invalid port");
+        }
+        this.failuresBeforeSuccess = failuresBeforeSuccess;
+        this.port = port;
+    }
 
-        // Number of requests that should fail before succeeding.
-        int failuresBeforeSuccess = 2;
-
-        if (args.length > 1) {
-            System.err.println("Usage: RetryLabServer [failures]");
-            return;
+    public synchronized void start() throws IOException {
+        if (server != null) {
+            throw new IllegalStateException("Server is already running");
         }
 
-        if (args.length == 1) {
-            try {
-                failuresBeforeSuccess = Integer.parseInt(args[0]);
-
-                if (failuresBeforeSuccess < 0) {
-                    throw new NumberFormatException();
-                }
-            } catch (NumberFormatException e) {
-                System.err.println("Failures must be a non-negative integer.");
-                return;
-            }
-        }
-
+        // Each start gets an independent failure counter.
         AtomicInteger requestCount = new AtomicInteger();
-
-        HttpServer server = HttpServer.create(
-                new InetSocketAddress("127.0.0.1", 8080), 0
+        HttpServer instance = HttpServer.create(
+                new InetSocketAddress("127.0.0.1", port), 0
         );
 
-        // Health endpoint.
-        server.createContext("/health", exchange -> {
-            sendResponse(exchange, 200, "RetryLab server is running");
-        });
+        instance.createContext("/health", exchange ->
+                sendResponse(exchange, 200, "RetryLab server is running"));
 
-        // Endpoint that intentionally fails before succeeding.
-        final int failureLimit = failuresBeforeSuccess;
-
-        server.createContext("/simulate", exchange -> {
+        instance.createContext("/simulate", exchange -> {
             if (!exchange.getRequestMethod().equals("GET")) {
                 sendResponse(exchange, 405, "Method Not Allowed");
                 return;
             }
 
             int attempt = requestCount.incrementAndGet();
-
-            if (attempt <= failureLimit) {
+            if (attempt <= failuresBeforeSuccess) {
                 sendResponse(exchange, 503,
                         "Attempt " + attempt + ": Simulated failure");
             } else {
-                sendResponse(exchange, 200,
-                        "Attempt " + attempt + ": Success");
+                sendResponse(exchange, 200, "Attempt " + attempt + ": Success");
             }
         });
 
-        server.start();
+        instance.start();
+        server = instance;
+    }
 
-        System.out.println("RetryLab server started on port 8080");
-        System.out.println("Failures before success: " + failureLimit);
+    public synchronized int getPort() {
+        if (server == null) {
+            throw new IllegalStateException("Server is not running");
+        }
+        return server.getAddress().getPort();
+    }
+
+    public synchronized void stop() {
+        if (server != null) {
+            server.stop(0);
+            server = null;
+        }
+    }
+
+    public static void main(String[] args) throws IOException, InterruptedException {
+        int failures = 2;
+        try {
+            if (args.length > 1) {
+                throw new IllegalArgumentException();
+            }
+            if (args.length == 1) {
+                failures = Integer.parseInt(args[0]);
+            }
+            if (failures < 0) {
+                throw new IllegalArgumentException();
+            }
+        } catch (IllegalArgumentException e) {
+            System.err.println("Usage: RetryLabServer [non-negative failures]");
+            return;
+        }
+
+        RetryLabServer server = new RetryLabServer(failures, 8080);
+        server.start();
+        try {
+            Runtime.getRuntime().addShutdownHook(new Thread(server::stop));
+            System.out.println("RetryLab server started on port " + server.getPort());
+            System.out.println("Failures before success: " + failures);
+            new CountDownLatch(1).await();
+        } finally {
+            server.stop();
+        }
     }
 
     private static void sendResponse(
-            HttpExchange exchange,
-            int status,
-            String message
+            HttpExchange exchange, int status, String message
     ) throws IOException {
-
         byte[] bytes = message.getBytes(StandardCharsets.UTF_8);
-
-        exchange.getResponseHeaders().set(
-                "Content-Type", "text/plain; charset=UTF-8"
-        );
-
+        exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=UTF-8");
         exchange.sendResponseHeaders(status, bytes.length);
 
         try (OutputStream output = exchange.getResponseBody()) {

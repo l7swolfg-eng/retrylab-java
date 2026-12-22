@@ -1,6 +1,6 @@
 package dev.retrylab;
 
-import java.io.IOException;
+import java.io.PrintStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -8,112 +8,88 @@ import java.time.Duration;
 import java.util.Locale;
 
 public class RetryLabClient {
+    public static void main(String[] args) {
+        System.exit(run(args, System.out, System.err));
+    }
 
-    public static void main(String[] args)
-            throws IOException, InterruptedException {
-
-        if (args.length != 1) {
-            System.err.println(
-                    "Usage: RetryLabClient <none|fixed|exponential>"
-            );
-            return;
-        }
-
-        int maxRetries = 2;
-        RetryStrategy strategy;
-
-        String mode = args[0].toLowerCase(Locale.ROOT);
-
-        switch (mode) {
-            case "none" -> {
-                maxRetries = 0;
-                strategy = new FixedDelayStrategy(0);
-            }
-
-            case "fixed" -> {
-                strategy = new FixedDelayStrategy(1000);
-            }
-
-            case "exponential" -> {
-                strategy = new ExponentialBackoffStrategy(1000);
-            }
-
-            default -> {
-                System.err.println("Unknown strategy: " + args[0]);
-                System.err.println(
-                        "Choose none, fixed, or exponential."
-                );
-                return;
-            }
-        }
-
-        System.out.println("Retry strategy: " + mode);
-        System.out.println();
-
+    public static int run(String[] args, PrintStream out, PrintStream err) {
         HttpClient client = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
                 .build();
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create("http://127.0.0.1:8080/simulate"))
+        return run(args, out, err, new RetryExecutor(client),
+                URI.create("http://127.0.0.1:8080/simulate"));
+    }
+
+    static int run(String[] args, PrintStream out, PrintStream err,
+                   RetryExecutor executor, URI uri) {
+        if (args.length < 1 || args.length > 3) {
+            printUsage(err);
+            return 2;
+        }
+
+        String mode = args[0].toLowerCase(Locale.ROOT);
+        RetryStrategy strategy = switch (mode) {
+            case "none" -> new FixedDelayStrategy(0);
+            case "fixed" -> new FixedDelayStrategy(1000);
+            case "exponential" -> new ExponentialBackoffStrategy(1000);
+            default -> null;
+        };
+
+        if (strategy == null) {
+            err.println("Unknown strategy: " + args[0]);
+            printUsage(err);
+            return 2;
+        }
+
+        RetryPolicy policy;
+        try {
+            int attempts = args.length >= 2 ? Integer.parseInt(args[1]) : 3;
+            long cap = args.length == 3 ? Long.parseLong(args[2])
+                    : RetryPolicy.DEFAULT_MAX_DELAY_MILLIS;
+            policy = new RetryPolicy(attempts, cap);
+            if (mode.equals("none")) {
+                policy = new RetryPolicy(1, cap);
+            }
+        } catch (IllegalArgumentException e) {
+            err.println("Invalid maxAttempts or maxDelayMillis.");
+            printUsage(err);
+            return 2;
+        }
+
+        HttpRequest request = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofSeconds(10))
                 .GET()
                 .build();
 
-        RetryExecutor.Result result = RetryExecutor.execute(
-                client,
-                request,
-                strategy,
-                maxRetries
-        );
+        out.println("Retry strategy: " + mode);
+        try {
+            RetryExecutor.Result result = executor.execute(request, strategy, policy);
 
-        if (result.statusCode() == 200) {
-            System.out.println("\nSuccess: " + result.body());
+            out.println();
+            RetryReport.printHistory(result, out);
+            out.println("Total attempts: " + result.attempts());
+            out.println("Total elapsed time: " + result.elapsedMillis() + " ms");
+            out.println("Outcome: " + result.outcome());
+            if (result.exception() != null) {
+                err.println("Request failed: " + result.exception());
+            } else {
+                out.println("Final status: " + result.statusCode());
+                if (result.outcome() == RetryExecutor.Outcome.SUCCESS) {
+                    out.println("Success: " + result.body());
+                }
+            }
 
-        } else if (result.statusCode() == 503) {
-            System.out.println(
-                    "\nFailed after " + result.attempts() + " attempt(s)."
-            );
-
-        } else {
-            System.out.println(
-                    "\nNon-retryable error: HTTP " + result.statusCode()
-            );
+            return result.outcome() == RetryExecutor.Outcome.SUCCESS ? 0 : 1;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            err.println("Request interrupted.");
+            return 1;
         }
-
-        printSummary(result);
     }
 
-    private static void printSummary(RetryExecutor.Result result) {
-
-        System.out.println("\n----- Retry Performance Summary -----\n");
-
-        System.out.printf(
-                "%-10s %-10s %-15s%n",
-                "Attempt", "Status", "Retry Delay"
-        );
-
-        for (int i = 0; i < result.history().size(); i++) {
-            RetryExecutor.Attempt attempt = result.history().get(i);
-
-            // No delay follows the final HTTP attempt.
-            String delay = i == result.history().size() - 1
-                    ? "-"
-                    : attempt.retryDelayMillis() + " ms";
-
-            System.out.printf(
-                    "%-10d %-10d %-15s%n",
-                    attempt.number(),
-                    attempt.statusCode(),
-                    delay
-            );
-        }
-
-        System.out.println();
-        System.out.println("Total attempts: " + result.attempts());
-        System.out.println(
-                "Total elapsed time: " + result.elapsedMillis() + " ms"
-        );
-        System.out.println("Final status: " + result.statusCode());
+    private static void printUsage(PrintStream err) {
+        err.println("Usage: RetryLabClient <none|fixed|exponential> "
+                + "[maxAttempts [maxDelayMillis]]");
     }
 }
