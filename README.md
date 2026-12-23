@@ -5,7 +5,8 @@ under controlled failure conditions.
 
 RetryLab starts a local server that simulates temporary failures, then measures
 how different retry strategies respond. It supports no retries, fixed delays,
-exponential backoff, and exponential backoff with full jitter.
+exponential backoff, and exponential backoff with full jitter. It can also
+simulate a concurrent burst of clients competing for limited server capacity.
 
 ## Requirements
 
@@ -36,6 +37,30 @@ failures on `/simulate`; subsequent requests return HTTP 200.
 
 Stop the server with Ctrl+C. Restart it between manual comparison experiments
 to reset the failure counter.
+
+The server also supports seeded random failures and capacity-limited
+processing. Each mode returns HTTP 503 for rejected simulated requests:
+
+```bash
+# Reject each request with probability 0.25, using seed 42.
+java -cp target/classes dev.retrylab.RetryLabServer random 0.25 42
+
+# Admit up to 20 simultaneous requests; hold a permit for 100 ms of processing.
+java -cp target/classes dev.retrylab.RetryLabServer capacity 20 100
+
+# Include Retry-After: 1 on capacity rejections.
+java -cp target/classes dev.retrylab.RetryLabServer capacity 20 100 1
+```
+
+The capacity arguments are `limit [processingMillis [retryAfterSeconds]]`.
+Processing defaults to 100 ms. Rejected requests shed load immediately,
+without processing or waiting for a permit. The optional Retry-After is
+expressed in delta-seconds and is sent only with capacity rejections.
+
+Programmatic callers can construct a `RetryLabServer` with
+`ServerMode.FirstRequests`, `ServerMode.RandomFailures`, or
+`ServerMode.Capacity`, plus a port (0 assigns a free port). Starting or
+restarting a server resets its admission state and time buckets.
 
 ### 2. Run the client
 
@@ -96,6 +121,91 @@ outcome, attempt count, and elapsed time. No separate server is required.
 The comparison exits with code 0 when the experiment completes, even if one
 or more strategies fail to obtain a successful HTTP response. A server startup
 error or interruption returns 1; invalid arguments return 2.
+
+### 4. Simulate many clients against limited capacity
+
+```bash
+java -cp target/classes dev.retrylab.RetryComparison simulate \
+    --clients 200 --capacity 20 --strategies fixed,exponential,jitter \
+    --seed 42 --runs 3
+```
+
+A fresh local server and HTTP client are created for every strategy and
+repetition. Each simulated client uses its own retry strategy and a shared
+thread-safe HTTP client configured explicitly for HTTP/1.1 because the
+JDK server does not support HTTP/2. A start gate releases all client virtual
+threads together once they are ready. Capacity mode is used for every run.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--clients` | 200 | Number of simultaneous clients |
+| `--capacity` | 20 | Maximum accepted requests in flight |
+| `--strategies` | fixed,exponential,jitter | Comma-separated strategies to compare |
+| `--seed` | 42 | Base seed for client retry randomness |
+| `--runs` | 1 | Independent repetitions per strategy |
+| `--max-attempts` | 5 | Total attempts per client, including the first |
+| `--initial-delay-ms` | 100 | Starting strategy delay in milliseconds |
+| `--max-delay-ms` | 30000 | Maximum effective retry delay in milliseconds |
+| `--processing-ms` | 100 | Processing time per accepted request |
+| `--retry-after-seconds` | absent | Optional server-requested wait on HTTP 503 |
+
+For a quicker smoke test:
+
+```bash
+java -cp target/classes dev.retrylab.RetryComparison simulate \
+    --clients 20 --capacity 5 --runs 2 --processing-ms 10 \
+    --initial-delay-ms 10 --max-delay-ms 100
+```
+
+Each row of the comparison table reports the median of each metric across
+runs (for an even number of runs, the two middle values are averaged).
+Metrics are calculated separately for each run:
+
+- **Sent:** sum of client attempts, including those ending in IOException.
+  This counts logical sends by RetryExecutor, not underlying TCP packets
+  or internal HTTP-client retransmissions.
+- **Received / Rejected:** server-observed GET requests to /simulate and
+  those denied admission (HTTP 503). Health checks and invalid methods
+  are excluded. Transport errors or internal retries can make these
+  counters differ from the logical client attempt count.
+- **Peak b1+/100ms:** maximum received requests in any 100 ms bucket
+  after bucket 0, or zero if there are no later buckets. Excluding the first
+  bucket reduces the influence of the initial arrival burst and early
+  retries on the peak comparison. Buckets are still relative to server
+  start, so connection setup or slow scheduling may spread initial arrivals
+  into later buckets; this metric is not a count of retries only.
+- **Reject %:** rejected / received, expressed as a percentage. All buckets
+  (including bucket 0) contribute to the numerator and denominator.
+- **Req/success:** total logical sends / successful clients, including all
+  attempts by clients who eventually gave up. This measures total client
+  request effort per successful completion, not the average attempts of
+  successful clients alone.
+- **All(ms):** elapsed time from the common start gate until the last
+  client completes, whether successful or not.
+- **Success / Gave up:** number of clients completing successfully and
+  number that finish without a successful response.
+- **p50(ms) / p95(ms):** nearest-rank completion time percentiles of
+  successful clients only, measured from the common start gate.
+- **Give-up p50:** nearest-rank median time to give up, calculated
+  separately over unsuccessful clients.
+
+The original bucket timeline remains unchanged, including bucket 0 and its
+received/rejected counts; only the reported peak excludes it. Each ratio
+is computed per run before taking the median, rather than dividing the
+median counts. A ratio is undefined when its denominator is zero, and a
+percentile is undefined if no clients qualify in that run. Undefined
+values are omitted from the respective across-run medians, and the table
+prints N/A if no run has a defined value. The separate success and give-up
+counts prevent a strategy from looking fast simply because it abandons
+clients quickly.
+
+The seed is used to derive a separate random generator for every client
+and repetition, in client-index order, and the same seed schedule is
+used for each strategy. Random failure mode also resets its seeded
+generator on server restart. Thread scheduling, HTTP connection setup,
+OS scheduling, and network overhead can still change real timings and
+admission order. Repeating runs and reporting medians reduces some of
+that variation but does not make results deterministic.
 
 ## Retry policy
 
@@ -179,6 +289,14 @@ the generated delays reproducible.
 - **RetryLabServer** — a startable and stoppable HTTP failure simulator.
   Construct with a port of 0 to let the OS allocate a free port and retrieve
   the actual port with `getPort()`.
+- **ServerMode / RequestAdmission** — immutable failure-mode configuration
+  and per-server admission state.
+- **RequestBuckets** — thread-safe, arrival-time request and rejection counters.
+- **LoadSimulation** — launches virtual-thread clients together and runs
+  independent trials for each strategy.
+- **SimulationMetrics / SimulationSummary** — per-run measurements and
+  per-metric medians across repetitions.
+- **SimulationCli** — parses the simulate subcommand and formats the table.
 - **RetryLabClient** — command-line entry point for individual strategies.
 - **RetryComparison** — runs independent scenarios using RetryLabServer.
 - **RetryExecutor** — sends requests, applies the policy and strategy,
@@ -193,6 +311,25 @@ the generated delays reproducible.
 
 The two CLI entry points expose `run(args, out, err)` methods, allowing
 tests to inspect output and exit codes without terminating the JVM.
+
+### Concurrency and thread safety
+
+The server uses a virtual-thread-per-request executor so slow accepted
+requests do not serialize all other handlers. A semaphore admits at most
+the configured number of in-flight requests; a nonblocking tryAcquire
+rejects excess requests, and a finally block releases accepted permits
+even when processing or response writing fails. An AtomicLong assigns
+request sequence numbers safely, and the seeded random failure generator
+is advanced under synchronization. RequestBuckets updates the received
+and rejected counts together under one lock and returns immutable,
+chronologically ordered snapshots, so concurrent recording cannot lose
+increments or produce partially updated buckets. Its lock is never held
+while processing or sending an HTTP response. Each simulated client owns
+its strategy and random generator, while the shared RetryExecutor keeps
+all per-execution state local to its call. CountDownLatch coordinates the
+start, and Future.get safely collects completed measurements before the
+simulation reads the server's final bucket snapshot. Server lifecycle
+operations are synchronized and each restart creates independent state.
 
 ### Result and attempt history
 
@@ -245,22 +382,28 @@ Interruption is deliberately not converted into a Result.
 mvn clean test
 mvn -Dtest=RetryExecutorTest test
 mvn -Dtest=RetryCliTest test
+mvn -Dtest=LoadSimulationTest,RetryLabCapacityTest,RequestBucketsTest,SimulationMetricsTest test
 ```
 
 Tests verify retryable and non-retryable outcomes, IOException recovery
 and exhaustion, interruption, Retry-After values, delay caps, attempt
-limits, request idempotency, result history, and CLI behavior. Unit tests script HTTP responses
-and advance a fake clock instead of sleeping or relying on wall-clock
-timing. Jitter tests use seeded random generators. HTTP integration tests
-start and stop local servers in-process using ephemeral ports, and they
-also inject fake time into the executor.
+limits, request idempotency, result history, and CLI behavior. Unit tests
+script HTTP responses and advance a fake clock instead of sleeping or
+relying on wall-clock timing. Jitter tests use seeded random generators.
+HTTP integration tests start and stop local servers in-process using
+ephemeral ports. Capacity tests hold a processing permit with latches
+instead of sleeping. The simulation integration tests use zero processing
+and retry delays and assert accounting invariants rather than timing
+values; metrics math and bucket boundaries use deterministic inputs.
 
 ## Scope
 
 RetryLab remains an illustrative local experiment, not a production-scale
-benchmark. The simulated server fails by request count rather than recovery
-time. The CLI uses GET requests. RetryLab checks request eligibility but
-cannot guarantee that a remote server correctly implements idempotency.
+benchmark. Capacity is measured at the HTTP handler's admission point,
+not the operating system's socket queue, and processing is modeled with
+a configurable delay rather than real application work. The CLI uses GET
+requests. RetryLab checks request eligibility but cannot guarantee that a
+remote server correctly implements idempotency.
 
 ## License
 

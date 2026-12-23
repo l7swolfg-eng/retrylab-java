@@ -6,6 +6,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.time.Duration;
+import java.util.Arrays;
 
 public class RetryComparison {
     public static void main(String[] args) {
@@ -13,6 +14,9 @@ public class RetryComparison {
     }
 
     public static int run(String[] args, PrintStream out, PrintStream err) {
+        if (args.length > 0 && args[0].equals("simulate")) {
+            return SimulationCli.run(Arrays.copyOfRange(args, 1, args.length), out, err);
+        }
         return run(args, out, err, new RetryExecutor(HttpClient.newHttpClient()));
     }
 
