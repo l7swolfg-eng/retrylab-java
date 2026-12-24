@@ -13,10 +13,12 @@ public class RetryExecutor {
     public enum Outcome {
         SUCCESS,
         RETRIES_EXHAUSTED,
-        NON_RETRYABLE_FAILURE
+        NON_RETRYABLE_FAILURE,
+        RETRY_BUDGET_EXHAUSTED,
+        CIRCUIT_OPEN
     }
 
-    // Exactly one of statusCode and exception is present for each attempt.
+    // Exactly one of statusCode and exception is present for each actual attempt.
     public record Attempt(
             int number,
             Integer statusCode,
@@ -41,11 +43,11 @@ public class RetryExecutor {
         }
 
         public Integer statusCode() {
-            return history.getLast().statusCode();
+            return history.isEmpty() ? null : history.getLast().statusCode();
         }
 
         public IOException exception() {
-            return history.getLast().exception();
+            return history.isEmpty() ? null : history.getLast().exception();
         }
     }
 
@@ -59,21 +61,35 @@ public class RetryExecutor {
     private final Sender sender;
     private final Clock clock;
     private final Sleeper sleeper;
+    private final RetryBudget budget;
+    private final CircuitBreaker breaker;
 
     public RetryExecutor(HttpClient client) {
         this(client, Clock.system(), Sleeper.system());
     }
 
     public RetryExecutor(HttpClient client, Clock clock, Sleeper sleeper) {
+        this(client, clock, sleeper, null, null);
+    }
+
+    public RetryExecutor(HttpClient client, Clock clock, Sleeper sleeper,
+                         RetryBudget budget, CircuitBreaker breaker) {
         this(request -> client.send(request, HttpResponse.BodyHandlers.ofString()),
-                clock, sleeper);
+                clock, sleeper, budget, breaker);
         Objects.requireNonNull(client);
     }
 
     RetryExecutor(Sender sender, Clock clock, Sleeper sleeper) {
+        this(sender, clock, sleeper, null, null);
+    }
+
+    RetryExecutor(Sender sender, Clock clock, Sleeper sleeper,
+                  RetryBudget budget, CircuitBreaker breaker) {
         this.sender = Objects.requireNonNull(sender);
         this.clock = Objects.requireNonNull(clock);
         this.sleeper = Objects.requireNonNull(sleeper);
+        this.budget = budget;
+        this.breaker = breaker;
     }
 
     public Result execute(
@@ -88,6 +104,7 @@ public class RetryExecutor {
         long start = clock.nanoTime();
         List<Attempt> history = new ArrayList<>();
         long delayBefore = 0;
+        String body = null;
 
         try {
             for (int number = 1; ; number++) {
@@ -95,22 +112,43 @@ public class RetryExecutor {
                     sleeper.sleep(delayBefore);
                 }
 
+                // Check admission after waiting and before spending any retry credit.
+                CircuitBreaker.Permit permit = breaker == null ? null
+                        : breaker.tryAcquire().orElse(null);
+                if (breaker != null && permit == null) {
+                    return result(Outcome.CIRCUIT_OPEN, body, start, history);
+                }
+
                 HttpResponse<String> response = null;
                 IOException failure = null;
-                try {
-                    response = sender.send(request);
-                } catch (IOException e) {
-                    failure = e;
+                try (permit) {
+                    if (budget != null) {
+                        if (number == 1) {
+                            budget.onOriginalRequest();
+                        } else if (!budget.trySpendRetry()) {
+                            return result(Outcome.RETRY_BUDGET_EXHAUSTED, body, start, history);
+                        }
+                    }
+
+                    try {
+                        response = sender.send(request);
+                    } catch (IOException e) {
+                        failure = e;
+                    }
+
+                    if (permit != null) {
+                        permit.complete(classify(response, failure));
+                    }
                 }
 
                 Integer status = response == null ? null : response.statusCode();
-                String body = response == null ? null : response.body();
+                body = response == null ? null : response.body();
                 String retryAfter = response == null ? null
                         : response.headers().firstValue("Retry-After").orElse(null);
 
                 history.add(new Attempt(number, status, failure, delayBefore, retryAfter));
 
-                if (status != null && status >= 200 && status < 300) {
+                if (isSuccess(status)) {
                     return result(Outcome.SUCCESS, body, start, history);
                 }
 
@@ -134,6 +172,24 @@ public class RetryExecutor {
             Thread.currentThread().interrupt();
             throw e;
         }
+    }
+
+    private static CircuitBreaker.Signal classify(HttpResponse<String> response, IOException failure) {
+        if (failure != null) {
+            return CircuitBreaker.Signal.RETRYABLE_FAILURE;
+        }
+        int status = response.statusCode();
+        if (isSuccess(status)) {
+            return CircuitBreaker.Signal.SUCCESS;
+        }
+        // Server health is independent of whether the particular request is safe to retry.
+        return RetryPolicy.isRetryableStatus(status)
+                ? CircuitBreaker.Signal.RETRYABLE_FAILURE
+                : CircuitBreaker.Signal.NON_RETRYABLE_FAILURE;
+    }
+
+    private static boolean isSuccess(Integer status) {
+        return status != null && status >= 200 && status < 300;
     }
 
     private Result result(

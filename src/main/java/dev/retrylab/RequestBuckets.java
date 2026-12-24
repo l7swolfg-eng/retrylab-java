@@ -4,7 +4,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.TreeMap;
-import java.util.concurrent.TimeUnit;
 
 /** A time series of simulated requests, grouped by arrival time. */
 public final class RequestBuckets {
@@ -19,12 +18,22 @@ public final class RequestBuckets {
     }
 
     private final Clock clock;
-    private final long startNanos;
+    private final RunTimeline timeline;
     private final TreeMap<Long, Counts> buckets = new TreeMap<>();
 
     public RequestBuckets(Clock clock) {
+        this(clock, startedTimeline(clock));
+    }
+
+    RequestBuckets(Clock clock, RunTimeline timeline) {
         this.clock = Objects.requireNonNull(clock);
-        this.startNanos = clock.nanoTime();
+        this.timeline = Objects.requireNonNull(timeline);
+    }
+
+    private static RunTimeline startedTimeline(Clock clock) {
+        RunTimeline timeline = new RunTimeline(clock);
+        timeline.start();
+        return timeline;
     }
 
     public void record(boolean rejected) {
@@ -32,7 +41,7 @@ public final class RequestBuckets {
     }
 
     public synchronized void recordAt(long arrivalNanos, boolean rejected) {
-        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(arrivalNanos - startNanos);
+        long elapsedMillis = timeline.elapsedMillis(arrivalNanos);
         long index = Math.max(0, elapsedMillis) / BUCKET_MILLIS;
         Counts counts = buckets.computeIfAbsent(index, ignored -> new Counts());
         // Update both counters together so snapshots cannot observe partial arrivals.

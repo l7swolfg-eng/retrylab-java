@@ -1,6 +1,7 @@
 package dev.retrylab;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.Function;
@@ -17,10 +18,26 @@ public record SimulationSummary(
         double allClientsFinishedMillis,
         double successfulClients,
         double clientsGaveUp,
+        double budgetPrevented,
+        double breakerPrevented,
         OptionalDouble successP50Millis,
         OptionalDouble successP95Millis,
-        OptionalDouble giveUpP50Millis
+        OptionalDouble giveUpP50Millis,
+        Optional<OutageSummary> outage
 ) {
+    public record OutageSummary(
+            double requestsReceivedDuringOutage,
+            double originalArrivalsDuringOutage,
+            OptionalDouble retryAmplification,
+            OptionalDouble beforeSuccessRate,
+            OptionalDouble duringSuccessRate,
+            OptionalDouble afterSuccessRate,
+            OptionalDouble recoveryMillis,
+            long recoveredRuns,
+            int totalRuns
+    ) {
+    }
+
     public static SimulationSummary median(List<SimulationMetrics> runs) {
         if (runs.isEmpty()) {
             throw new IllegalArgumentException("At least one run is required");
@@ -36,9 +53,32 @@ public record SimulationSummary(
                 medianOf(runs, SimulationMetrics::allClientsFinishedMillis),
                 medianOf(runs, SimulationMetrics::successfulClients),
                 medianOf(runs, SimulationMetrics::clientsGaveUp),
+                medianOf(runs, SimulationMetrics::budgetPrevented),
+                medianOf(runs, SimulationMetrics::breakerPrevented),
                 optionalMedian(runs, SimulationMetrics::successP50Millis),
                 optionalMedian(runs, SimulationMetrics::successP95Millis),
-                optionalMedian(runs, SimulationMetrics::giveUpP50Millis));
+                optionalMedian(runs, SimulationMetrics::giveUpP50Millis),
+                summarizeOutage(runs));
+    }
+
+    private static Optional<OutageSummary> summarizeOutage(List<SimulationMetrics> runs) {
+        if (runs.stream().noneMatch(run -> run.outage().isPresent())) {
+            return Optional.empty();
+        }
+        if (runs.stream().anyMatch(run -> run.outage().isEmpty())) {
+            throw new IllegalArgumentException("Cannot aggregate burst and outage runs together");
+        }
+
+        return Optional.of(new OutageSummary(
+                medianOf(runs, run -> run.outage().orElseThrow().requestsReceivedDuringOutage()),
+                medianOf(runs, run -> run.outage().orElseThrow().originalArrivalsDuringOutage()),
+                ratioMedian(runs, run -> run.outage().orElseThrow().retryAmplification()),
+                ratioMedian(runs, run -> run.outage().orElseThrow().beforeSuccessRate()),
+                ratioMedian(runs, run -> run.outage().orElseThrow().duringSuccessRate()),
+                ratioMedian(runs, run -> run.outage().orElseThrow().afterSuccessRate()),
+                optionalMedian(runs, run -> run.outage().orElseThrow().recoveryMillis()),
+                runs.stream().filter(run -> run.outage().orElseThrow().recoveryMillis().isPresent())
+                        .count(), runs.size()));
     }
 
     private static double medianOf(List<SimulationMetrics> runs,

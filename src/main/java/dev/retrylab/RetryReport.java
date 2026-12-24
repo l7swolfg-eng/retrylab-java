@@ -20,6 +20,7 @@ final class RetryReport {
     }
 
     static String responseLabel(Integer status, Exception exception) {
-        return status != null ? "HTTP " + status : exception.getClass().getSimpleName();
+        return status != null ? "HTTP " + status
+                : exception != null ? exception.getClass().getSimpleName() : "Not sent";
     }
 }

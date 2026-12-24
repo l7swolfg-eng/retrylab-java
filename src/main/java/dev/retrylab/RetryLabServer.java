@@ -19,9 +19,11 @@ public class RetryLabServer {
     private final int port;
     private final Clock clock;
     private final Sleeper sleeper;
+    private final RunTimeline suppliedTimeline;
     private HttpServer server;
     private ExecutorService workers;
     private RequestBuckets buckets;
+    private AtomicLong outageReceived;
 
     public RetryLabServer(int failuresBeforeSuccess, int port) {
         this(new ServerMode.FirstRequests(failuresBeforeSuccess), port);
@@ -32,6 +34,10 @@ public class RetryLabServer {
     }
 
     public RetryLabServer(ServerMode mode, int port, Clock clock, Sleeper sleeper) {
+        this(mode, port, clock, sleeper, null);
+    }
+
+    RetryLabServer(ServerMode mode, int port, Clock clock, Sleeper sleeper, RunTimeline timeline) {
         if (port < 0 || port > 65535) {
             throw new IllegalArgumentException("Invalid port");
         }
@@ -39,6 +45,7 @@ public class RetryLabServer {
         this.port = port;
         this.clock = Objects.requireNonNull(clock);
         this.sleeper = Objects.requireNonNull(sleeper);
+        this.suppliedTimeline = timeline;
     }
 
     public synchronized void start() throws IOException {
@@ -48,7 +55,12 @@ public class RetryLabServer {
 
         AtomicLong requestCount = new AtomicLong();
         RequestAdmission admission = new RequestAdmission(mode);
-        RequestBuckets recorder = new RequestBuckets(clock);
+        RunTimeline timeline = suppliedTimeline != null ? suppliedTimeline : new RunTimeline(clock);
+        if (suppliedTimeline == null) {
+            timeline.start();
+        }
+        RequestBuckets recorder = new RequestBuckets(clock, timeline);
+        AtomicLong outageCount = new AtomicLong();
         HttpServer instance = HttpServer.create(
                 new InetSocketAddress("127.0.0.1", port), 1024);
         ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
@@ -58,12 +70,13 @@ public class RetryLabServer {
             instance.createContext("/health", exchange ->
                     sendResponse(exchange, 200, "RetryLab server is running"));
             instance.createContext("/simulate", exchange ->
-                    handleSimulation(exchange, requestCount, admission, recorder));
+                    handleSimulation(exchange, requestCount, admission, recorder, timeline, outageCount));
 
             instance.start();
             server = instance;
             workers = executor;
             buckets = recorder;
+            outageReceived = outageCount;
         } catch (RuntimeException e) {
             instance.stop(0);
             executor.shutdownNow();
@@ -72,7 +85,8 @@ public class RetryLabServer {
     }
 
     private void handleSimulation(HttpExchange exchange, AtomicLong requestCount,
-                                  RequestAdmission admission, RequestBuckets recorder)
+                                  RequestAdmission admission, RequestBuckets recorder,
+                                  RunTimeline timeline, AtomicLong outageCount)
             throws IOException {
         try {
             if (!exchange.getRequestMethod().equals("GET")) {
@@ -82,12 +96,18 @@ public class RetryLabServer {
 
             long arrival = clock.nanoTime();
             long attempt = requestCount.incrementAndGet();
-            boolean accepted = admission.tryAcquire(attempt);
+            boolean duringOutage = mode instanceof ServerMode.Outage outage
+                    && outage.window().contains(timeline.elapsedMillis(arrival));
+            if (duringOutage) {
+                outageCount.incrementAndGet();
+            }
+            // An outage rejects immediately and never occupies a processing permit.
+            boolean accepted = !duringOutage && admission.tryAcquire(attempt);
             recorder.recordAt(arrival, !accepted);
 
+            ServerMode.Capacity capacity = mode.capacitySettings();
             if (!accepted) {
-                if (mode instanceof ServerMode.Capacity capacity
-                        && capacity.retryAfterSeconds() != null) {
+                if (capacity != null && capacity.retryAfterSeconds() != null) {
                     exchange.getResponseHeaders().set("Retry-After",
                             Long.toString(capacity.retryAfterSeconds()));
                 }
@@ -96,8 +116,7 @@ public class RetryLabServer {
             }
 
             try {
-                if (mode instanceof ServerMode.Capacity capacity
-                        && capacity.processingMillis() > 0) {
+                if (capacity != null && capacity.processingMillis() > 0) {
                     sleeper.sleep(capacity.processingMillis());
                 }
                 sendResponse(exchange, 200, "Attempt " + attempt + ": Success");
@@ -121,6 +140,10 @@ public class RetryLabServer {
 
     public synchronized List<RequestBuckets.Bucket> requestBuckets() {
         return buckets == null ? List.of() : buckets.snapshot();
+    }
+
+    public synchronized long outageRequestsReceived() {
+        return outageReceived == null ? 0 : outageReceived.get();
     }
 
     public synchronized void stop() {

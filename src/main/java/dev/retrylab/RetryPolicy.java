@@ -31,8 +31,12 @@ public record RetryPolicy(
     }
 
     public boolean isRetryable(HttpRequest request, int statusCode) {
+        return isRetryableStatus(statusCode) && permitsRetry(request);
+    }
+
+    static boolean isRetryableStatus(int statusCode) {
         return switch (statusCode) {
-            case 429, 502, 503, 504 -> permitsRetry(request);
+            case 429, 502, 503, 504 -> true;
             default -> false;
         };
     }

@@ -12,26 +12,26 @@ final class FakeTime implements Clock, Sleeper {
     private final List<Long> sleeps = new ArrayList<>();
 
     @Override
-    public Instant now() {
+    public synchronized Instant now() {
         return START.plusMillis(elapsedMillis);
     }
 
     @Override
-    public long nanoTime() {
+    public synchronized long nanoTime() {
         return TimeUnit.MILLISECONDS.toNanos(elapsedMillis);
     }
 
     @Override
-    public void sleep(long millis) {
+    public synchronized void sleep(long millis) {
         sleeps.add(millis);
         advance(millis);
     }
 
-    void advance(long millis) {
+    synchronized void advance(long millis) {
         elapsedMillis += millis;
     }
 
-    List<Long> sleeps() {
+    synchronized List<Long> sleeps() {
         return List.copyOf(sleeps);
     }
 }

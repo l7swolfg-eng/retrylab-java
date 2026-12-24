@@ -26,6 +26,8 @@ class LoadSimulationTest {
 
             for (SimulationMetrics metrics : summary.runs()) {
                 assertEquals(20, metrics.successfulClients() + metrics.clientsGaveUp());
+                assertEquals(0, metrics.budgetPrevented());
+                assertEquals(0, metrics.breakerPrevented());
                 assertTrue(metrics.totalRequestsSent() >= 20);
                 assertTrue(metrics.totalRequestsSent() <= 60);
                 assertTrue(metrics.requestsReceived() >= metrics.successfulClients());
@@ -46,6 +48,27 @@ class LoadSimulationTest {
                     assertTrue(metrics.successP95Millis().getAsLong()
                             <= metrics.allClientsFinishedMillis());
                 }
+            }
+        }
+    }
+
+    @Test
+    void guardedRunsAccountForBlockedRequestsWithoutCountingThemAsSends() throws Exception {
+        LoadSimulation.Config config = new LoadSimulation.Config(20, new ServerMode.Capacity(5, 0, null),
+                new RetryPolicy(4, 0), 0, 42, 2,
+                new RetryBudget.Config(0.2, 1), new CircuitBreaker.Config(50, 2, 1000));
+        var summaries = LoadSimulation.compare(config, List.of(LoadSimulation.Strategy.FIXED,
+                LoadSimulation.Strategy.JITTER));
+
+        for (var summary : summaries) {
+            assertEquals(2, summary.runs().size());
+            assertEquals(SimulationSummary.median(summary.runs()), summary.median());
+            for (SimulationMetrics metrics : summary.runs()) {
+                assertEquals(20, metrics.successfulClients() + metrics.clientsGaveUp());
+                assertTrue(metrics.budgetPrevented() + metrics.breakerPrevented() <= metrics.clientsGaveUp());
+                assertTrue(metrics.totalRequestsSent() >= 20 - metrics.breakerPrevented());
+                assertTrue(metrics.totalRequestsSent() <= 80);
+                assertTrue(metrics.requestsRejected() <= metrics.requestsReceived());
             }
         }
     }

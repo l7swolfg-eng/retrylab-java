@@ -6,7 +6,8 @@ under controlled failure conditions.
 RetryLab starts a local server that simulates temporary failures, then measures
 how different retry strategies respond. It supports no retries, fixed delays,
 exponential backoff, and exponential backoff with full jitter. It can also
-simulate a concurrent burst of clients competing for limited server capacity.
+simulate a concurrent burst of clients competing for limited server capacity,
+or sustained open-loop traffic through a temporary outage.
 
 ## Requirements
 
@@ -55,12 +56,13 @@ java -cp target/classes dev.retrylab.RetryLabServer capacity 20 100 1
 The capacity arguments are `limit [processingMillis [retryAfterSeconds]]`.
 Processing defaults to 100 ms. Rejected requests shed load immediately,
 without processing or waiting for a permit. The optional Retry-After is
-expressed in delta-seconds and is sent only with capacity rejections.
+expressed in delta-seconds and is sent only with capacity or outage rejections.
 
 Programmatic callers can construct a `RetryLabServer` with
 `ServerMode.FirstRequests`, `ServerMode.RandomFailures`, or
-`ServerMode.Capacity`, plus a port (0 assigns a free port). Starting or
-restarting a server resets its admission state and time buckets.
+`ServerMode.Capacity`, or `ServerMode.Outage` (capacity plus an outage window),
+with a port (0 assigns a free port). Starting or restarting a standalone server
+resets its admission state and time buckets.
 
 ### 2. Run the client
 
@@ -133,12 +135,31 @@ java -cp target/classes dev.retrylab.RetryComparison simulate \
 A fresh local server and HTTP client are created for every strategy and
 repetition. Each simulated client uses its own retry strategy and a shared
 thread-safe HTTP client configured explicitly for HTTP/1.1 because the
-JDK server does not support HTTP/2. A start gate releases all client virtual
-threads together once they are ready. Capacity mode is used for every run.
+JDK server does not support HTTP/2.
+
+- **Burst (default):** a start gate releases all client virtual threads
+  together once they are ready. Capacity mode reveals how simultaneous
+  retries can amplify overload and how jitter spreads them out.
+- **Outage:** clients arrive at a fixed rate independently of previous
+  completions. During the configured half-open time interval, every
+  simulated GET returns 503 immediately; otherwise, capacity admission
+  and processing work normally. Requests accepted before the outage may
+  finish normally. This scenario reveals how budgets and breakers reduce
+  load during sustained failures rather than just redistribute retries.
+
+Both scenarios share a monotonic start timestamp between the arrival
+scheduler and the server. Outage arrivals use absolute deadlines, not
+a delay relative to the previous client; slow responses do not slow the
+offered traffic.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--clients` | 200 | Number of simultaneous clients |
+| `--scenario` | burst | burst or outage |
+| `--clients` | 200 | Number of simultaneous clients; burst only |
+| `--rate` | 100 | Original clients per second; outage only |
+| `--duration-ms` | 10000 | Duration of scheduled arrivals; outage only |
+| `--outage-start-ms` | 3000 | Inclusive outage start; outage only |
+| `--outage-end-ms` | 6000 | Exclusive outage end; outage only |
 | `--capacity` | 20 | Maximum accepted requests in flight |
 | `--strategies` | fixed,exponential,jitter | Comma-separated strategies to compare |
 | `--seed` | 42 | Base seed for client retry randomness |
@@ -148,6 +169,44 @@ threads together once they are ready. Capacity mode is used for every run.
 | `--max-delay-ms` | 30000 | Maximum effective retry delay in milliseconds |
 | `--processing-ms` | 100 | Processing time per accepted request |
 | `--retry-after-seconds` | absent | Optional server-requested wait on HTTP 503 |
+| `--budget` | disabled | Retry credits earned per original send, between 0 and 1 |
+| `--budget-capacity` | 10 | Maximum and initial retry credits; requires --budget |
+| `--breaker` | disabled | Failure rate percent, window size, cooldown in ms |
+
+Enable either protection independently or use both:
+
+```bash
+java -cp target/classes dev.retrylab.RetryComparison simulate \
+    --clients 200 --capacity 20 --seed 42 --runs 3 \
+    --budget 0.2 --budget-capacity 10 --breaker 50,20,2000
+```
+
+The breaker arguments are `failureRatePercent,window,cooldownMs`.
+When enabled, the usual configuration is 50% of the last 20 eligible
+completed calls and a 2,000 ms cooldown. Each run and strategy gets a fresh
+budget and breaker, shared across that run's clients.
+
+To compare strategies during a sustained outage with the default traffic
+schedule:
+
+```bash
+java -cp target/classes dev.retrylab.RetryComparison simulate --scenario outage
+```
+
+To evaluate both protections under the same offered load:
+
+```bash
+java -cp target/classes dev.retrylab.RetryComparison simulate --scenario outage \
+    --rate 100 --duration-ms 10000 --outage-start-ms 3000 --outage-end-ms 6000 \
+    --capacity 20 --budget 0.2 --breaker 50,20,2000 --runs 3
+```
+
+Compare the guarded run against the same configuration without the budget
+and breaker (or enable either separately). The defaults schedule 1,000
+original clients and a three-second outage. The window must satisfy
+`0 <= start < end <= duration`; `--clients` is invalid in outage mode, and
+outage-specific flags are invalid in burst mode. Logical requests may finish
+after the arrival duration.
 
 For a quicker smoke test:
 
@@ -171,8 +230,8 @@ Metrics are calculated separately for each run:
 - **Peak b1+/100ms:** maximum received requests in any 100 ms bucket
   after bucket 0, or zero if there are no later buckets. Excluding the first
   bucket reduces the influence of the initial arrival burst and early
-  retries on the peak comparison. Buckets are still relative to server
-  start, so connection setup or slow scheduling may spread initial arrivals
+  retries on the peak comparison. Simulation buckets are relative to the
+  common run start, so connection setup or slow scheduling may spread initial arrivals
   into later buckets; this metric is not a count of retries only.
 - **Reject %:** rejected / received, expressed as a percentage. All buckets
   (including bucket 0) contribute to the numerator and denominator.
@@ -180,17 +239,22 @@ Metrics are calculated separately for each run:
   attempts by clients who eventually gave up. This measures total client
   request effort per successful completion, not the average attempts of
   successful clients alone.
-- **All(ms):** elapsed time from the common start gate until the last
+- **All(ms):** elapsed time from the common run start until the last
   client completes, whether successful or not.
 - **Success / Gave up:** number of clients completing successfully and
   number that finish without a successful response.
+- **Budget blocks / Breaker blocks:** send attempts prevented by each
+  protection, including breaker-denied initial requests. A denial stops
+  the client and counts once. These are not actual sends, not server
+  rejections, and not hypothetical future retries. Guarded runs can send
+  fewer requests than the number of clients if original requests are blocked.
 - **p50(ms) / p95(ms):** nearest-rank completion time percentiles of
-  successful clients only, measured from the common start gate.
+  successful clients only, measured from each scheduled original arrival.
 - **Give-up p50:** nearest-rank median time to give up, calculated
   separately over unsuccessful clients.
 
-The original bucket timeline remains unchanged, including bucket 0 and its
-received/rejected counts; only the reported peak excludes it. Each ratio
+The bucket timeline retains its received/rejected counts and 100 ms
+resolution, including bucket 0; only the reported peak excludes it. Each ratio
 is computed per run before taking the median, rather than dividing the
 median counts. A ratio is undefined when its denominator is zero, and a
 percentile is undefined if no clients qualify in that run. Undefined
@@ -198,6 +262,28 @@ values are omitted from the respective across-run medians, and the table
 prints N/A if no run has a defined value. The separate success and give-up
 counts prevent a strategy from looking fast simply because it abandons
 clients quickly.
+
+Outage mode adds a second table:
+
+- **Outage recv:** actual server receipts in the outage window, with an
+  inclusive start and exclusive end. It is counted at handler arrival,
+  not estimated from the 100 ms timeline.
+- **Outage orig:** scheduled original arrivals in the outage window,
+  including clients whose original request was blocked by the breaker.
+- **Amplification:** Outage recv divided by Outage orig. It includes retries
+  from clients that arrived earlier and can be below one when protection
+  prevents original sends.
+- **Before % / During % / After %:** eventual logical-client success rate
+  grouped by scheduled original arrival, regardless of when each client
+  finishes. A blocked or exhausted client is unsuccessful.
+- **Recovery(ms):** time from the outage's end to the end of the first
+  three consecutive nonempty 100 ms arrival buckets whose combined
+  eventual logical-client success rate reaches at least 95%. Only complete
+  buckets wholly after the outage and within the arrival duration qualify;
+  straddling or partial buckets do not. This is a retrospective cohort
+  measure, not the time when the server reports its recovery. N/A means
+  no qualifying window occurred. Across repetitions the recovery median
+  uses defined values only; **Recovered** reports how many runs qualified.
 
 The seed is used to derive a separate random generator for every client
 and repetition, in client-index order, and the same seed schedule is
@@ -264,6 +350,84 @@ response arrives. Malformed or past values are ignored for scheduling, but
 the raw header is retained in the history. The configured delay cap takes
 precedence even if the server requests a longer wait.
 
+## Retry budget and circuit breaker
+
+These optional protections compose with the existing attempt policy,
+backoff strategies, and Retry-After handling. Both are disabled by default.
+
+### Retry budget
+
+A retry budget limits retry amplification when many clients experience a
+failure at once. It is a shared token bucket that starts full at the
+configured capacity (10 tokens by default).
+
+- Every admitted original request deposits `ratio` tokens, capped at the
+  bucket capacity, regardless of whether that request succeeds or fails.
+- Every admitted retry spends one token; retry responses do not refill it.
+- If a retry cannot spend a token, execution stops with
+  `RETRY_BUDGET_EXHAUSTED` and does not send the retry.
+
+For example, `--budget 0.2` permits roughly one retry for every five original
+requests in steady state, plus the initial reserve. Over a run, retries
+cannot exceed the initial capacity plus ratio times the original sends;
+credits discarded when the bucket is full can make the actual limit lower.
+An original request prevented by the breaker does not earn credit. Use a
+retry budget when limiting overall retry traffic is important, regardless
+of the outcome of original requests.
+
+### Circuit breaker
+
+A circuit breaker temporarily stops requests to a service experiencing
+many failures so that it has a chance to recover.
+
+- **Closed:** requests are admitted. The breaker keeps a sliding window of
+  the last N eligible completed calls (successes and retryable HTTP
+  statuses 429, 502, 503, 504 or IOException failures). Non-retryable
+  responses and interrupted/cancelled calls do not enter this window.
+  Once N calls are present, a failure rate at or above the configured
+  threshold opens the breaker.
+- **Open:** new original requests and retries are blocked with
+  `CIRCUIT_OPEN` until the monotonic cooldown expires. Already admitted
+  calls are not cancelled.
+- **Half-open:** exactly one trial call can be in flight. All other calls
+  are blocked. A successful trial or non-retryable response (such as 404)
+  closes the breaker and clears its failure window; a retryable failure
+  reopens it and restarts the cooldown. A non-retryable response still
+  fails the logical request. Cancelling an unused or interrupted
+  trial releases the slot for another trial without recording a failure.
+
+The default programmatic configuration is a 50% failure threshold over
+20 completed calls and a 2-second cooldown. Use a circuit breaker when
+continued failures suggest that a downstream service needs recovery time.
+Retryable failure classification measures the service response independently
+of whether a specific request method is eligible to retry.
+
+### Composing the protections
+
+Before each actual send, the executor checks the circuit breaker, then
+deposits original-request credit or spends a retry token. A breaker denial
+never spends credit; if the budget denies a half-open retry, its unused
+trial permit is released. Retry backoff is performed before these admission
+checks so that a planned retry can become eligible during the wait, but
+that delay can also precede a blocked send. Neither protection bypasses
+the existing retry policy or idempotency rules. Each denied request counts
+once and is absent from the attempt history.
+
+Programmatic use:
+
+```java
+Clock clock = Clock.system();
+RetryBudget budget = new RetryBudget(0.2, 10);
+CircuitBreaker breaker = new CircuitBreaker(
+        new CircuitBreaker.Config(50, 20, 2000), clock);
+RetryExecutor executor = new RetryExecutor(
+        client, clock, Sleeper.system(), budget, breaker);
+```
+
+Pass null for either optional protection to disable it. Reuse the same
+instances across executors or clients targeting the same simulated service
+to share the limit and breaker state.
+
 ## Retry strategies
 
 The strategy calculates the wait before retry number 1, 2, and so on.
@@ -292,8 +456,14 @@ the generated delays reproducible.
 - **ServerMode / RequestAdmission** — immutable failure-mode configuration
   and per-server admission state.
 - **RequestBuckets** — thread-safe, arrival-time request and rejection counters.
-- **LoadSimulation** — launches virtual-thread clients together and runs
-  independent trials for each strategy.
+- **LoadSimulation** — launches virtual-thread clients in burst or
+  open-loop mode and runs independent trials for each strategy.
+- **RunTimeline / ArrivalSchedule** — shared monotonic origin and absolute
+  arrival deadlines.
+- **OutageWindow / OutageScenario** — validated outage interval and offered
+  traffic schedule.
+- **OutageMetrics** — exact outage load, amplification, arrival-cohort
+  success and recovery measurements.
 - **SimulationMetrics / SimulationSummary** — per-run measurements and
   per-metric medians across repetitions.
 - **SimulationCli** — parses the simulate subcommand and formats the table.
@@ -303,6 +473,9 @@ the generated delays reproducible.
   and returns results without printing.
 - **RetryPolicy** — defines retryability, max attempts, and delay cap.
 - **RetryAfter** — parses server-requested retry delays.
+- **RetryBudget** — synchronized traffic-funded retry token bucket.
+- **CircuitBreaker** — synchronized sliding failure window, cooldown, and
+  atomic half-open trial admission.
 - **RetryStrategy** — interface implemented by the fixed, exponential,
   and jitter strategies.
 - **Clock / Sleeper** — injectable wall and monotonic clock and wait
@@ -326,23 +499,40 @@ chronologically ordered snapshots, so concurrent recording cannot lose
 increments or produce partially updated buckets. Its lock is never held
 while processing or sending an HTTP response. Each simulated client owns
 its strategy and random generator, while the shared RetryExecutor keeps
-all per-execution state local to its call. CountDownLatch coordinates the
-start, and Future.get safely collects completed measurements before the
-simulation reads the server's final bucket snapshot. Server lifecycle
+all per-execution state local to its call. CountDownLatch coordinates the burst
+start, while the outage scheduler dispatches virtual threads at absolute
+deadlines without waiting for completion. The shared timeline publishes its
+origin before any clients dispatch. An AtomicLong counts exact outage
+receipts independently of bucket boundaries. Future.get safely collects
+completed measurements before the simulation reads the server's final
+bucket snapshot. Server lifecycle
 operations are synchronized and each restart creates independent state.
+The shared retry budget serializes credit deposits and withdrawals under
+one lock, using exact decimal arithmetic for fractional tokens. The breaker
+serializes window updates, state transitions, and trial reservation under its
+own lock. Each admitted call has a generation-tagged permit, preventing
+late completions from an old circuit epoch from changing a recovered
+breaker. Neither protection holds its lock during an HTTP send or retry
+delay.
 
 ### Result and attempt history
 
-`RetryExecutor.Result` has three possible outcomes:
+`RetryExecutor.Result` has five possible outcomes:
 
 - `SUCCESS`
 - `RETRIES_EXHAUSTED`
 - `NON_RETRYABLE_FAILURE`
+- `RETRY_BUDGET_EXHAUSTED`
+- `CIRCUIT_OPEN`
 
 The result contains the final response body (if available), elapsed
 milliseconds, and an immutable list of completed attempts. The final HTTP
 status or IOException is available through `statusCode()` or `exception()`,
-respectively. Exactly one is non-null for each completed attempt.
+respectively. Exactly one is non-null for each actual attempt. If the
+breaker blocks the original request, the history is empty, attempts is
+zero, and statusCode, exception, and body are null. A rejected retry
+retains the last actual response or exception without inventing another
+attempt.
 
 Each `Attempt` contains its number, HTTP status or IOException, the
 scheduled delay **before** that attempt, and its response's raw Retry-After
@@ -382,19 +572,26 @@ Interruption is deliberately not converted into a Result.
 mvn clean test
 mvn -Dtest=RetryExecutorTest test
 mvn -Dtest=RetryCliTest test
+mvn -Dtest=RetryBudgetTest,CircuitBreakerTest,RetryProtectionTest test
 mvn -Dtest=LoadSimulationTest,RetryLabCapacityTest,RequestBucketsTest,SimulationMetricsTest test
+mvn -Dtest=ArrivalScheduleTest,OutageServerTest,OutageMetricsTest,OutageSimulationTest test
 ```
 
 Tests verify retryable and non-retryable outcomes, IOException recovery
 and exhaustion, interruption, Retry-After values, delay caps, attempt
-limits, request idempotency, result history, and CLI behavior. Unit tests
+limits, request idempotency, result history, budget exhaustion and refill,
+breaker transitions, concurrent half-open admission, guard composition,
+and CLI behavior. Unit tests
 script HTTP responses and advance a fake clock instead of sleeping or
 relying on wall-clock timing. Jitter tests use seeded random generators.
 HTTP integration tests start and stop local servers in-process using
 ephemeral ports. Capacity tests hold a processing permit with latches
 instead of sleeping. The simulation integration tests use zero processing
 and retry delays and assert accounting invariants rather than timing
-values; metrics math and bucket boundaries use deterministic inputs.
+values; metrics math, outage boundaries, and arrival scheduling use
+deterministic fake-clock inputs. The live outage integration test compares
+traffic with and without the breaker using a short real arrival schedule;
+it checks accounting and reduced load rather than exact arrival timings.
 
 ## Scope
 

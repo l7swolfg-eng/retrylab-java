@@ -15,8 +15,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 
 public final class LoadSimulation {
     private LoadSimulation() {
@@ -35,13 +33,29 @@ public final class LoadSimulation {
     }
 
     public record Config(int clients, ServerMode.Capacity serverMode, RetryPolicy policy,
-                         long initialDelayMillis, long seed, int runs) {
+                         long initialDelayMillis, long seed, int runs,
+                         RetryBudget.Config budget, CircuitBreaker.Config breaker,
+                         OutageScenario outage) {
+        public Config(int clients, ServerMode.Capacity serverMode, RetryPolicy policy,
+                      long initialDelayMillis, long seed, int runs,
+                      RetryBudget.Config budget, CircuitBreaker.Config breaker) {
+            this(clients, serverMode, policy, initialDelayMillis, seed, runs, budget, breaker, null);
+        }
+
+        public Config(int clients, ServerMode.Capacity serverMode, RetryPolicy policy,
+                      long initialDelayMillis, long seed, int runs) {
+            this(clients, serverMode, policy, initialDelayMillis, seed, runs, null, null);
+        }
+
         public Config {
             if (clients < 1 || runs < 1 || initialDelayMillis < 0) {
                 throw new IllegalArgumentException("Clients and runs must be positive; delay cannot be negative");
             }
             Objects.requireNonNull(serverMode);
             Objects.requireNonNull(policy);
+            if (outage != null && clients != outage.schedule().clientCount()) {
+                throw new IllegalArgumentException("Outage clients must match the arrival schedule");
+            }
         }
     }
 
@@ -78,7 +92,12 @@ public final class LoadSimulation {
             throw new IllegalArgumentException("Run index outside configured runs");
         }
 
-        RetryLabServer server = new RetryLabServer(config.serverMode(), 0);
+        Clock clock = Clock.system();
+        Sleeper sleeper = Sleeper.system();
+        RunTimeline timeline = new RunTimeline(clock);
+        ServerMode mode = config.outage() == null ? config.serverMode()
+                : new ServerMode.Outage(config.serverMode(), config.outage().window());
+        RetryLabServer server = new RetryLabServer(mode, 0, clock, sleeper, timeline);
         server.start();
         try (ExecutorService network = Executors.newVirtualThreadPerTaskExecutor();
              HttpClient client = createHttpClient(network);
@@ -89,42 +108,54 @@ public final class LoadSimulation {
                             .plusSeconds(10))
                     .GET().build();
 
-            Clock clock = Clock.system();
-            RetryExecutor executor = new RetryExecutor(client, clock, Sleeper.system());
+            // Guards are shared by every client in this run, never by another run.
+            RetryBudget budget = config.budget() == null ? null : new RetryBudget(config.budget());
+            CircuitBreaker breaker = config.breaker() == null ? null
+                    : new CircuitBreaker(config.breaker(), clock);
+            RetryExecutor executor = new RetryExecutor(client, clock, sleeper, budget, breaker);
             CountDownLatch ready = new CountDownLatch(config.clients());
             CountDownLatch startGate = new CountDownLatch(1);
-            AtomicLong startNanos = new AtomicLong();
             List<Future<SimulationMetrics.ClientCompletion>> futures = new ArrayList<>();
 
             // Allocate seeds in client-index order before scheduling can reorder work.
             SplittableRandom seeds = new SplittableRandom(config.seed() + runIndex);
             try {
-                for (int i = 0; i < config.clients(); i++) {
-                    RetryStrategy clientStrategy = strategy.create(
-                            config.initialDelayMillis(), seeds.nextLong());
-                    futures.add(workers.submit(() -> {
-                        ready.countDown();
-                        startGate.await();
+                if (config.outage() == null) {
+                    for (int i = 0; i < config.clients(); i++) {
+                        RetryStrategy clientStrategy = strategy.create(
+                                config.initialDelayMillis(), seeds.nextLong());
+                        futures.add(workers.submit(() -> {
+                            ready.countDown();
+                            startGate.await();
+                            return executeClient(executor, request, clientStrategy,
+                                    config.policy(), timeline, 0);
+                        }));
+                    }
 
-                        RetryExecutor.Result result = executor.execute(request, clientStrategy,
-                                config.policy());
-                        long completion = TimeUnit.NANOSECONDS.toMillis(
-                                clock.nanoTime() - startNanos.get());
-                        return new SimulationMetrics.ClientCompletion(result.attempts(),
-                                result.outcome() == RetryExecutor.Outcome.SUCCESS, completion);
-                    }));
+                    // Everyone is parked at the same gate before the shared start timestamp.
+                    ready.await();
+                    timeline.start();
+                    startGate.countDown();
+                } else {
+                    ArrivalSchedule schedule = config.outage().schedule();
+                    timeline.start();
+                    for (int i = 0; i < schedule.clientCount(); i++) {
+                        RetryStrategy clientStrategy = strategy.create(
+                                config.initialDelayMillis(), seeds.nextLong());
+                        long arrival = schedule.offsetMillis(i);
+                        schedule.awaitArrival(i, timeline, sleeper);
+                        // Submit independently of earlier clients: this is open-loop traffic.
+                        futures.add(workers.submit(() -> executeClient(executor, request,
+                                clientStrategy, config.policy(), timeline, arrival)));
+                    }
                 }
-
-                // Everyone is parked at the same gate before the shared start timestamp.
-                ready.await();
-                startNanos.set(clock.nanoTime());
-                startGate.countDown();
 
                 List<SimulationMetrics.ClientCompletion> completions = new ArrayList<>();
                 for (Future<SimulationMetrics.ClientCompletion> future : futures) {
                     completions.add(future.get());
                 }
-                return SimulationMetrics.from(completions, server.requestBuckets());
+                return SimulationMetrics.from(completions, server.requestBuckets(),
+                        config.outage(), server.outageRequestsReceived());
             } catch (ExecutionException e) {
                 throw new IOException("Simulation client failed", e.getCause());
             } finally {
@@ -138,5 +169,14 @@ public final class LoadSimulation {
         } finally {
             server.stop();
         }
+    }
+
+    private static SimulationMetrics.ClientCompletion executeClient(
+            RetryExecutor executor, HttpRequest request, RetryStrategy strategy,
+            RetryPolicy policy, RunTimeline timeline, long arrivalMillis
+    ) throws InterruptedException {
+        RetryExecutor.Result result = executor.execute(request, strategy, policy);
+        return new SimulationMetrics.ClientCompletion(result.attempts(), result.outcome(),
+                arrivalMillis, timeline.elapsedMillis());
     }
 }

@@ -10,8 +10,8 @@ final class RequestAdmission {
 
     RequestAdmission(ServerMode mode) {
         this.mode = mode;
-        this.permits = mode instanceof ServerMode.Capacity capacity
-                ? new Semaphore(capacity.maxInFlight()) : null;
+        ServerMode.Capacity capacity = mode.capacitySettings();
+        this.permits = capacity == null ? null : new Semaphore(capacity.maxInFlight());
         this.random = mode instanceof ServerMode.RandomFailures failures
                 ? new SplittableRandom(failures.seed()) : null;
     }
@@ -22,6 +22,7 @@ final class RequestAdmission {
             case ServerMode.RandomFailures failures -> nextSample() >= failures.failureRate();
             // Never queue overloaded requests behind accepted requests.
             case ServerMode.Capacity ignored -> permits.tryAcquire();
+            case ServerMode.Outage ignored -> permits.tryAcquire();
         };
     }
 

@@ -1,8 +1,10 @@
 package dev.retrylab;
 
+import java.util.Objects;
+
 /** Immutable configuration; a fresh admission controller is created on each start. */
 public sealed interface ServerMode permits ServerMode.FirstRequests,
-        ServerMode.RandomFailures, ServerMode.Capacity {
+        ServerMode.RandomFailures, ServerMode.Capacity, ServerMode.Outage {
 
     record FirstRequests(int failures) implements ServerMode {
         public FirstRequests {
@@ -37,6 +39,21 @@ public sealed interface ServerMode permits ServerMode.FirstRequests,
                 throw new IllegalArgumentException("Retry-After cannot be negative");
             }
         }
+    }
+
+    record Outage(Capacity capacity, OutageWindow window) implements ServerMode {
+        public Outage {
+            Objects.requireNonNull(capacity);
+            Objects.requireNonNull(window);
+        }
+    }
+
+    default Capacity capacitySettings() {
+        return switch (this) {
+            case Capacity capacity -> capacity;
+            case Outage outage -> outage.capacity();
+            default -> null;
+        };
     }
 
     static ServerMode parse(String[] args) {
