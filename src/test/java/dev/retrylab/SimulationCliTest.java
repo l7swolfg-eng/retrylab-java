@@ -24,6 +24,7 @@ class SimulationCliTest {
         assertNull(defaults.config().budget());
         assertNull(defaults.config().breaker());
         assertNull(defaults.config().outage());
+        assertNull(defaults.outputDirectory());
 
         SimulationCli.Options options = SimulationCli.parse(new String[]{
                 "--clients", "20", "--capacity", "5", "--strategies", "jitter,fixed",
@@ -95,7 +96,9 @@ class SimulationCliTest {
                 {"simulate", "--scenario", "outage", "--outage-start-ms", "6000"},
                 {"simulate", "--scenario", "outage", "--outage-end-ms", "10001"},
                 {"simulate", "--scenario", "burst", "--rate", "10"},
-                {"simulate", "--duration-ms", "1000"}
+                {"simulate", "--duration-ms", "1000"},
+                {"simulate", "--out"}, {"simulate", "--out", " "},
+                {"simulate", "--out", "one", "--out", "two"}
         }) {
             assertEquals(2, RetryComparison.run(args, out, err));
         }
@@ -161,6 +164,7 @@ class SimulationCliTest {
         String output = outBytes.toString(StandardCharsets.UTF_8);
         assertTrue(output.contains("Scenario: burst"));
         assertTrue(!output.contains("Outage metrics"));
+        assertTrue(!output.contains("Results written to"));
         assertTrue(output.contains("runs 2"));
         assertTrue(output.contains("median of each metric"));
         assertTrue(output.contains("Peak b1+/100ms"));

@@ -20,8 +20,25 @@ public record SimulationMetrics(
         OptionalLong successP50Millis,
         OptionalLong successP95Millis,
         OptionalLong giveUpP50Millis,
-        Optional<OutageMetrics> outage
+        Optional<OutageMetrics> outage,
+        List<RequestBuckets.Bucket> buckets
 ) {
+    public SimulationMetrics {
+        // Preserve the exact snapshot used to calculate the run's metrics.
+        buckets = List.copyOf(buckets);
+    }
+
+    public SimulationMetrics(long totalRequestsSent, long requestsReceived, long requestsRejected,
+                             long peakRequestsAfterBucketZero, long allClientsFinishedMillis,
+                             long successfulClients, long clientsGaveUp, long budgetPrevented,
+                             long breakerPrevented, OptionalLong successP50Millis,
+                             OptionalLong successP95Millis, OptionalLong giveUpP50Millis,
+                             Optional<OutageMetrics> outage) {
+        this(totalRequestsSent, requestsReceived, requestsRejected, peakRequestsAfterBucketZero,
+                allClientsFinishedMillis, successfulClients, clientsGaveUp, budgetPrevented,
+                breakerPrevented, successP50Millis, successP95Millis, giveUpP50Millis, outage, List.of());
+    }
+
     public SimulationMetrics(long totalRequestsSent, long requestsReceived, long requestsRejected,
                              long peakRequestsAfterBucketZero, long allClientsFinishedMillis,
                              long successfulClients, long clientsGaveUp, long budgetPrevented,
@@ -89,7 +106,7 @@ public record SimulationMetrics(
                 percentile(successfulTimes, 50), percentile(successfulTimes, 95),
                 percentile(failedTimes, 50),
                 outage == null ? Optional.empty()
-                        : Optional.of(OutageMetrics.from(completions, outage, receivedDuringOutage)));
+                        : Optional.of(OutageMetrics.from(completions, outage, receivedDuringOutage)), buckets);
     }
 
     public OptionalDouble rejectionRate() {

@@ -2,6 +2,8 @@ package dev.retrylab;
 
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.Path;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -13,7 +15,7 @@ final class SimulationCli {
     private SimulationCli() {
     }
 
-    record Options(LoadSimulation.Config config, List<LoadSimulation.Strategy> strategies) {
+    record Options(LoadSimulation.Config config, List<LoadSimulation.Strategy> strategies, Path outputDirectory) {
         Options {
             strategies = List.copyOf(strategies);
         }
@@ -54,7 +56,15 @@ final class SimulationCli {
                 : config.breaker()));
 
         try {
-            printResults(LoadSimulation.compare(config, options.strategies()), out);
+            if (options.outputDirectory() != null) {
+                Files.createDirectories(options.outputDirectory());
+            }
+            List<LoadSimulation.StrategySummary> results = LoadSimulation.compare(config, options.strategies());
+            printResults(results, out);
+            if (options.outputDirectory() != null) {
+                SimulationExport.write(options.outputDirectory(), config, results, args);
+                out.println("Results written to " + options.outputDirectory());
+            }
             return 0;
         } catch (IOException e) {
             err.println("Could not run simulation: " + e);
@@ -81,6 +91,7 @@ final class SimulationCli {
         long processing = 100;
         long seed = 42;
         Long retryAfter = null;
+        Path outputDirectory = null;
         Double budgetRatio = null;
         int budgetCapacity = RetryBudget.DEFAULT_CAPACITY;
         CircuitBreaker.Config breaker = null;
@@ -102,6 +113,12 @@ final class SimulationCli {
             switch (flag) {
                 case "--clients" -> clients = Integer.parseInt(value);
                 case "--scenario" -> scenario = value;
+                case "--out" -> {
+                    if (value.isBlank()) {
+                        throw new IllegalArgumentException("--out requires a directory path");
+                    }
+                    outputDirectory = Path.of(value);
+                }
                 case "--rate" -> rate = Integer.parseInt(value);
                 case "--duration-ms" -> duration = Long.parseLong(value);
                 case "--outage-start-ms" -> outageStart = Long.parseLong(value);
@@ -147,7 +164,7 @@ final class SimulationCli {
         }
         return new Options(new LoadSimulation.Config(clients,
                 new ServerMode.Capacity(capacity, processing, retryAfter),
-                new RetryPolicy(maxAttempts, maxDelay), initialDelay, seed, runs, budget, breaker, outage), strategies);
+                new RetryPolicy(maxAttempts, maxDelay), initialDelay, seed, runs, budget, breaker, outage), strategies, outputDirectory);
     }
 
     private static CircuitBreaker.Config parseBreaker(String value) {
@@ -251,6 +268,6 @@ final class SimulationCli {
         err.println("       [--max-attempts N] [--initial-delay-ms N] [--max-delay-ms N]");
         err.println("       [--processing-ms N] [--retry-after-seconds N]");
         err.println("       [--budget ratio [--budget-capacity N]]");
-        err.println("       [--breaker failureRatePercent,window,cooldownMs]");
+        err.println("       [--breaker failureRatePercent,window,cooldownMs] [--out directory]");
     }
 }

@@ -1,0 +1,10 @@
+scenario,strategy,seed,runs,clients,capacity,processing_ms,max_attempts,initial_delay_ms,max_delay_ms,retry_after_seconds,budget_ratio,budget_capacity,breaker_failure_rate_percent,breaker_window,breaker_cooldown_ms,rate_per_second,duration_ms,outage_start_ms,outage_end_ms,run,run_seed,requests_sent,requests_received,requests_rejected,peak_after_bucket_0,rejection_rate,requests_per_successful_client,all_finished_ms,successful_clients,clients_gave_up,budget_prevented,breaker_prevented,success_p50_ms,success_p95_ms,give_up_p50_ms,outage_received,outage_originals,outage_amplification,before_success_rate,during_success_rate,after_success_rate,recovery_ms
+burst,fixed,42,3,200,20,100,5,100,30000,,,,,,,,,,,1,42,703,703,580,173,0.8250355618776671,5.715447154471545,980,123,77,0,0,628,864,806,,,,,,,
+burst,fixed,42,3,200,20,100,5,100,30000,,,,,,,,,,,2,43,800,800,700,147,0.875,8.0,573,100,100,0,0,349,572,521,,,,,,,
+burst,fixed,42,3,200,20,100,5,100,30000,,,,,,,,,,,3,44,800,800,700,180,0.875,8.0,555,100,100,0,0,327,543,464,,,,,,,
+burst,exponential,42,3,200,20,100,5,100,30000,,,,,,,,,,,1,42,800,800,700,180,0.875,8.0,1669,100,100,0,0,453,1669,1578,,,,,,,
+burst,exponential,42,3,200,20,100,5,100,30000,,,,,,,,,,,2,43,797,797,697,180,0.8745294855708908,7.97,1721,100,100,0,0,497,1721,1625,,,,,,,
+burst,exponential,42,3,200,20,100,5,100,30000,,,,,,,,,,,3,44,775,775,669,180,0.863225806451613,7.311320754716981,1663,106,94,0,0,443,1663,1569,,,,,,,
+burst,jitter,42,3,200,20,100,5,100,30000,,,,,,,,,,,1,42,770,770,582,180,0.7558441558441559,4.095744680851064,1362,188,12,0,0,545,1105,421,,,,,,,
+burst,jitter,42,3,200,20,100,5,100,30000,,,,,,,,,,,2,43,769,769,584,172,0.7594278283485045,4.1567567567567565,1372,185,15,0,0,535,1237,408,,,,,,,
+burst,jitter,42,3,200,20,100,5,100,30000,,,,,,,,,,,3,44,775,775,590,167,0.7612903225806451,4.1891891891891895,1511,185,15,0,0,536,1253,408,,,,,,,

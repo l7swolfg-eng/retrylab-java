@@ -1,0 +1,4 @@
+command=java -jar target/retrylab.jar simulate '--scenario' 'burst' '--clients' '200' '--capacity' '20' '--seed' '42' '--runs' '3' '--out' 'results/burst'
+scenario=burst
+seed=42
+runs=3

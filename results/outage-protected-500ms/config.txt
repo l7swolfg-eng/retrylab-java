@@ -1,0 +1,4 @@
+command=java -jar target/retrylab.jar simulate '--scenario' 'outage' '--seed' '42' '--runs' '3' '--budget' '0.2' '--breaker' '50,20,500' '--out' 'results/outage-protected-500ms'
+scenario=outage
+seed=42
+runs=3
