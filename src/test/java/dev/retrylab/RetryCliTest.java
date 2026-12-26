@@ -1,10 +1,18 @@
 package dev.retrylab;
 
+import dev.retrylab.cli.RetryLabClient;
+import dev.retrylab.export.SimulationExport;
+import dev.retrylab.retry.RetryExecutor;
+import dev.retrylab.retry.TestResponse;
+import dev.retrylab.simulation.LoadSimulation;
+import dev.retrylab.time.FakeTime;
+
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
@@ -22,13 +30,25 @@ class RetryCliTest {
     private final FakeTime time = new FakeTime();
 
     @Test
+    void uncheckedIoFailureIsReportedWithoutAStackTrace() {
+        int status = RetryLabClient.run(new String[]{"fixed"}, out, err, command -> {
+            throw new UncheckedIOException(new IOException("stream failed"));
+        }, URI_FOR_TEST);
+
+        assertEquals(1, status);
+        assertTrue(errors().contains("stream failed"));
+        assertFalse(errors().contains("\tat "));
+        assertTrue(output().isEmpty());
+    }
+
+    @Test
     void clientReturnsUsageErrorWithoutSendingRequests() {
         RetryExecutor executor = neverSend();
         for (String[] args : new String[][]{
                 {}, {"unknown"}, {"fixed", "0"}, {"fixed", "abc"},
                 {"fixed", "2", "-1"}, {"fixed", "2", "100", "extra"}
         }) {
-            assertEquals(2, RetryLabClient.run(args, out, err, executor, URI_FOR_TEST));
+            assertEquals(2, runClient(args, out, err, executor, URI_FOR_TEST));
         }
         assertTrue(errors().contains("Usage: RetryLabClient"));
     }
@@ -41,7 +61,7 @@ class RetryCliTest {
                         ? TestResponse.of(request, 503, "2")
                         : TestResponse.of(request, 200, null), time, time);
 
-        int code = RetryLabClient.run(new String[]{"FIXED", "2", "250"},
+        int code = runClient(new String[]{"FIXED", "2", "250"},
                 out, err, executor, URI_FOR_TEST);
 
         assertEquals(0, code);
@@ -63,7 +83,7 @@ class RetryCliTest {
             return TestResponse.of(request, 503, null);
         }, time, time);
 
-        assertEquals(1, RetryLabClient.run(new String[]{"none", "9"},
+        assertEquals(1, runClient(new String[]{"none", "9"},
                 out, err, executor, URI_FOR_TEST));
         assertEquals(1, calls.get());
         assertTrue(output().contains("RETRIES_EXHAUSTED"));
@@ -76,7 +96,7 @@ class RetryCliTest {
             throw new IOException("test failure");
         }, time, time);
 
-        assertEquals(1, RetryLabClient.run(new String[]{"exponential", "2", "20"},
+        assertEquals(1, runClient(new String[]{"exponential", "2", "20"},
                 out, err, executor, URI_FOR_TEST));
         assertTrue(output().contains("IOException"));
         assertTrue(output().contains("RETRIES_EXHAUSTED"));
@@ -89,7 +109,7 @@ class RetryCliTest {
         RetryExecutor executor = new RetryExecutor(request ->
                 TestResponse.of(request, 404, null), time, time);
 
-        assertEquals(1, RetryLabClient.run(new String[]{"fixed"},
+        assertEquals(1, runClient(new String[]{"fixed"},
                 out, err, executor, URI_FOR_TEST));
         assertTrue(output().contains("NON_RETRYABLE_FAILURE"));
         assertTrue(time.sleeps().isEmpty());
@@ -102,7 +122,7 @@ class RetryCliTest {
         }, time, time);
 
         try {
-            assertEquals(1, RetryLabClient.run(new String[]{"fixed"},
+            assertEquals(1, runClient(new String[]{"fixed"},
                     out, err, executor, URI_FOR_TEST));
             assertTrue(Thread.currentThread().isInterrupted());
             assertTrue(errors().contains("interrupted"));
@@ -154,6 +174,13 @@ class RetryCliTest {
         } finally {
             Thread.interrupted();
         }
+    }
+
+    private int runClient(String[] args, PrintStream out, PrintStream err,
+                          RetryExecutor executor, URI uri) {
+        return RetryLabClient.run(args, out, err, command -> SimulationExport.printClient(command.mode(),
+                () -> LoadSimulation.runClient(executor, command.request(), command.mode(),
+                        command.attempts(), command.maxDelayMillis(), out, err), out, err), uri);
     }
 
     private RetryExecutor neverSend() {

@@ -1,11 +1,19 @@
 package dev.retrylab;
 
+import dev.retrylab.retry.ExponentialBackoffStrategy;
+import dev.retrylab.retry.ExponentialJitterStrategy;
+import dev.retrylab.retry.FixedDelayStrategy;
+import dev.retrylab.retry.RetryExecutor;
+import dev.retrylab.retry.RetryPolicy;
+import dev.retrylab.time.FakeTime;
+
 import org.junit.jupiter.api.Test;
 
 import java.net.http.HttpClient;
 import java.util.List;
+import java.util.Random;
 
-import static dev.retrylab.RetryExecutor.Outcome.*;
+import static dev.retrylab.retry.RetryExecutor.Outcome.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class RetryComparisonTest {
@@ -81,6 +89,37 @@ class RetryComparisonTest {
             assertEquals(List.of(new RetryExecutor.Attempt(1, 200, null, 0, null)),
                     result.history());
             assertTrue(time.sleeps().isEmpty());
+        }
+    }
+
+    @Test
+    void jitterWorksWithRetryComparison() throws Exception {
+        FakeTime time = new FakeTime();
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            RetryExecutor.Result result = RetryComparison.runScenario(
+                    new RetryExecutor(client, time, time),
+                    new ExponentialJitterStrategy(10, new Random(8)),
+                    new RetryPolicy(3, 30_000), 2);
+
+            assertEquals(200, result.statusCode());
+            assertEquals(3, result.attempts());
+            List<RetryExecutor.Attempt> history = result.history();
+            assertEquals(3, history.size());
+            assertEquals(503, history.get(0).statusCode());
+            assertEquals(503, history.get(1).statusCode());
+            assertEquals(200, history.get(2).statusCode());
+
+            assertEquals(0, history.get(0).delayBeforeMillis());
+            assertTrue(history.get(1).delayBeforeMillis() >= 0);
+            assertTrue(history.get(1).delayBeforeMillis() <= 10);
+            assertTrue(history.get(2).delayBeforeMillis() >= 0);
+            assertTrue(history.get(2).delayBeforeMillis() <= 20);
+
+            ExponentialJitterStrategy expected = new ExponentialJitterStrategy(10, new Random(8));
+            assertEquals(expected.delayMillis(1), history.get(1).delayBeforeMillis());
+            assertEquals(expected.delayMillis(2), history.get(2).delayBeforeMillis());
+            assertEquals(history.get(1).delayBeforeMillis() + history.get(2).delayBeforeMillis(),
+                    result.elapsedMillis());
         }
     }
 }

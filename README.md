@@ -77,39 +77,35 @@ three-second failure window.
 
 ## Architecture
 
-```text
-                     RetryComparison (CLI)
-                              |
-                              v
-                         SimulationCli
-                              |
-                              v
-                        LoadSimulation
-               (fresh server and guards per run)
-                    /                       \
-                   v                         v
-        Virtual-thread clients        RetryLabServer (HTTP/1.1)
-                   |                         |
-                   v                         v
-             RetryExecutor --------------> RequestAdmission
-                   |                  HTTP   (capacity / outage)
-                   |                         |
-        +----------+----------+              v
-        |          |          |        RequestBuckets (100 ms)
-        v          v          v              |
-   RetryPolicy  Strategy  Shared guards      |
-   Retry-After  fixed/exp  budget +          |
-   idempotency  /jitter    breaker           |
-        |                                    |
-        +----------- completions ------------+
-                              |
-                              v
-                  SimulationMetrics / Summary
-                    /                     \
-                   v                       v
-             Console table           SimulationExport
-                                  CSV + SVG + config.txt
+```mermaid
+flowchart TD
+    ROOT["dev.retrylab<br/>RetryComparison"]
+    CLI["cli<br/>SimulationCli"]
+    EXP["export<br/>SimulationExport"]
+    SIM["simulation<br/>LoadSimulation"]
+    RET["retry<br/>RetryExecutor"]
+    SRV["server<br/>RetryLabServer"]
+    PRO["protection<br/>CircuitBreaker"]
+    TME["time<br/>Clock"]
+
+    ROOT -->|command arguments| CLI
+    ROOT -->|run settings and strategies| SIM
+    SIM -->|run metrics and medians| EXP
+    CLI -->|client request and retry limits| EXP
+    ROOT -->|report directory and command flags| EXP
+    SIM -->|requests and policies| RET
+    SIM -->|capacity and outage window| SRV
+    RET -->|HTTP attempts| SRV
+    SRV -->|request counts| SIM
+    RET -->|originals and attempt outcomes| PRO
+    PRO -->|permits and retry credits| RET
+    TME -->|retry delays and timing| RET
+    TME -->|arrival offsets| SIM
+    TME -->|request timestamps| SRV
+    TME -->|cooldown timestamps| PRO
 ```
+
+Arrows show the data passed between packages, including HTTP traffic and returned results, rather than Java imports.
 
 The client and server use Java virtual threads. A start gate synchronizes
 the burst; an absolute-deadline scheduler supplies outage arrivals. Both
@@ -387,9 +383,12 @@ RetryExecutor.Result result = executor.execute(
 Here `request` is a Java HttpRequest. Results include the final outcome,
 status/exception, response body, elapsed time, and immutable attempt
 history with each prior delay and raw Retry-After. Guard-blocked sends
-are not invented attempts. The executor also accepts injectable Clock
-and Sleeper implementations and optional shared RetryBudget and
-CircuitBreaker instances. For custom experiments, RetryLabServer supports
+are not invented attempts. For custom timing, implement the existing
+`RetryExecutor.Sender` and delegate `now()`, `nanoTime()`, and `sleep(long)`
+to a `Clock` and `Sleeper`, as `LoadSimulation` does. The constructor
+`RetryExecutor(sender, budget, breaker)` accepts a shared `RetryBudget`
+and `CircuitBreaker` (use `null` for either disabled guard).
+For custom experiments, RetryLabServer supports
 first-N failures, seeded random failures, capacity and outage modes;
 port 0 lets tests allocate a free port.
 
