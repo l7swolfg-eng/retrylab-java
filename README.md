@@ -374,23 +374,36 @@ production-scale performance benchmark.
 ## Programmatic use
 
 ```java
+import dev.retrylab.retry.ExponentialBackoffStrategy;
+import dev.retrylab.retry.RetryExecutor;
+import dev.retrylab.retry.RetryPolicy;
+
 HttpClient client = HttpClient.newHttpClient();
 RetryExecutor executor = new RetryExecutor(client);
 RetryExecutor.Result result = executor.execute(
         request, new ExponentialBackoffStrategy(100), new RetryPolicy(5, 30_000));
 ```
 
-Here `request` is a Java HttpRequest. Results include the final outcome,
-status/exception, response body, elapsed time, and immutable attempt
-history with each prior delay and raw Retry-After. Guard-blocked sends
-are not invented attempts. For custom timing, implement the existing
-`RetryExecutor.Sender` and delegate `now()`, `nanoTime()`, and `sleep(long)`
-to a `Clock` and `Sleeper`, as `LoadSimulation` does. The constructor
-`RetryExecutor(sender, budget, breaker)` accepts a shared `RetryBudget`
-and `CircuitBreaker` (use `null` for either disabled guard).
-For custom experiments, RetryLabServer supports
-first-N failures, seeded random failures, capacity and outage modes;
-port 0 lets tests allocate a free port.
+In this example, `request` is a Java `HttpRequest`. The result contains
+the final outcome, HTTP status or exception, response body, elapsed time,
+and an immutable history of attempts. Each attempt records the delay
+that preceded it and the original Retry-After header, if present.
+Requests blocked by the retry budget or circuit breaker do not count
+as attempts because they never reach the server.
+
+To control timing, inject a `dev.retrylab.time.Clock` and `Sleeper`
+using `new RetryExecutor(client, clock, sleeper)`. This allows tests
+to simulate delays without actually waiting.
+
+To share a retry budget and circuit breaker across requests, use
+`new RetryExecutor(client, clock, sleeper, budget, breaker)` with
+instances of `dev.retrylab.protection.RetryBudget` and `CircuitBreaker`.
+Pass `null` for either protection mechanism to disable it independently.
+
+For custom experiments, `dev.retrylab.server.RetryLabServer` can
+simulate the first N requests failing, seeded random failures, limited
+server capacity, or scheduled outages. Setting the port to 0 allows
+the operating system to assign an available port for testing.
 
 ## Tests and CI
 
