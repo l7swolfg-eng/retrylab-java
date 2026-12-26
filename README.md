@@ -305,9 +305,11 @@ rate. Although exponential backoff increases the interval between retries,
 clients experiencing failures simultaneously can remain synchronized,
 producing repeated spikes in server traffic. With limited server capacity,
 these concentrated retry waves cause additional requests to be rejected.
-Five synchronized waves admitting 20 clients each would explain the
-100 successes observed for both strategies (5 × 20 = 100), but the
-server limits concurrent requests, not admissions per wave.
+Because every client retries at the same instant, each wave meets a
+server that can hold only 20 requests at once, and each accepted request
+occupies its slot for the full 100 ms, so the rest of the wave is rejected.
+Five attempts therefore admit at most 5 × 20 = 100 clients, matching the
+100 successes observed for both strategies.
 
 Full jitter distributes retries across randomized time intervals, reducing
 contention for available server capacity. In this experiment, jitter

@@ -45,7 +45,7 @@ public record RetryPolicy(
         }
     }
 
-    RetryPolicy allowNonIdempotent(boolean allow) {
+    public RetryPolicy allowNonIdempotent(boolean allow) {
         return new RetryPolicy(maxAttempts, maxDelayMillis, allow);
     }
 
